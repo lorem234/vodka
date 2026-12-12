@@ -936,6 +936,33 @@ impl Request {
     }
 }
 
+// The pager checks released blocks while holding the allocator lock. Avoid
+// taking the scheduler mutex and scanning every lane on a definite miss.
+// Collisions only send us through the original exact check. A read is
+// registered before publication and remains covered through cancellation
+// or completion, including while the worker has released its file handle.
+const PAGE_SHIFT: usize = 18;
+const BUCKETS: usize = 1 << 16;
+static DESTINATIONS: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+
+fn destination_pages(at: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = at >> PAGE_SHIFT;
+    let last = at.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
+    (first..=last).take(BUCKETS).map(|page| page & (BUCKETS - 1))
+}
+
+#[test]
+fn destination_index_covers_crossings_wrap_and_empty_writes() {
+    let page = 1 << PAGE_SHIFT;
+    let pages = |at, size| destination_pages(at, size).collect::<Vec<_>>();
+    assert_eq!(pages(0, page), [0]);
+    assert_eq!(pages(page, 0), [1]);
+    assert_eq!(pages(page - 1, 2), [0, 1]);
+    assert_eq!(pages(page * BUCKETS - 1, 2), [BUCKETS - 1, 0]);
+    assert_eq!(pages(usize::MAX, 2), [BUCKETS - 1]);
+    assert_eq!(destination_pages(0, usize::MAX).count(), BUCKETS);
+}
+
 /// A queued read request, holding a reference on its file source (if any) so
 /// releasing an `IDStorageFile` after enqueueing cannot free it while the
 /// request is still queued or running (larp #5461).
@@ -947,6 +974,11 @@ impl QueuedRequest {
     fn new(request: Request) -> Self {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
+        }
+        if let Some((at, len)) = request.address_destination() {
+            for page in destination_pages(at, len) {
+                DESTINATIONS[page].fetch_add(1, Ordering::SeqCst);
+            }
         }
         Self { request }
     }
@@ -963,6 +995,11 @@ impl QueuedRequest {
 
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
+        if let Some((at, len)) = self.address_destination() {
+            for page in destination_pages(at, len) {
+                DESTINATIONS[page].fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.release_file();
     }
 }
@@ -980,12 +1017,21 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    let single = at >> PAGE_SHIFT == at.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
+    let empty = || !destination_pages(at, len).any(|page| DESTINATIONS[page].load(Ordering::SeqCst) != 0);
+    if single && empty() {
+        return false;
+    }
     let Some(scheduler) = scheduler() else {
         return false;
     };
     let end = at.saturating_add(len.max(1));
     let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
     let lanes = scheduler.lock();
+    // A multi-page observation needs a consistent snapshot of the lanes.
+    if !single && empty() {
+        return false;
+    }
     lanes.lanes.values().any(|l| {
         l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             || l.reads.iter().any(|r| meets(r.1.address_destination()))

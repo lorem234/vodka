@@ -452,6 +452,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         free_in_layer_heaps_mb = free,
         private_commit_mb = mb(crate::host::private_bytes()),
         private_resident_mb = mb(crate::host::private_resident()),
+        idle_read_mb = mb(crate::mips::read_pool_bytes() as u64),
+        available_ram_mb = mb(crate::host::available_physical_ram().unwrap_or(0)),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),

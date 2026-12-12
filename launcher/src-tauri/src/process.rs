@@ -287,10 +287,11 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 fn laptop_defaults(child: &mut Command, root: &Path) {
     if root.join("series-s-4050.txt").is_file() {
         for (key, value) in [
-            ("LARP_THIN_THREADS", "4"),
-            ("LARP_THIN_PRIORITY", "normal"),
-            ("LARP_DEFER_LISTS", "auto"),
-            ("LARP_ARENA_KEEP", "96"),
+            ("LARP_THIN_THREADS", "5"),
+            ("LARP_THIN_PRIORITY", "above_normal"),
+            ("LARP_DEFER_LISTS", "1"),
+            ("LARP_ARENA_KEEP", "32"),
+            ("LARP_INFLATE_CACHE_MB", "96"),
         ] {
             if std::env::var_os(key).is_none() {
                 child.env(key, value);

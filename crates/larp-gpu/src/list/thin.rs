@@ -187,9 +187,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Pinned objects survive until close or abandonment, even across chunk
+    /// boundaries. A slot collision merely takes another reference.
+    pinned: [usize; 32],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -204,6 +204,11 @@ impl Drop for Front {
 }
 
 impl Front {
+    #[inline]
+    fn pin_slot(addr: usize) -> usize {
+        ((addr >> 4) ^ (addr >> 12)) & 31
+    }
+
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
     /// `larp-list-*` translator threads if the title frees the object early.
@@ -213,13 +218,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = Self::pin_slot(addr);
+        if addr == self.pinned[slot] {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.pinned[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -242,7 +248,7 @@ impl Front {
                 tracing::info!(cancelled, reclaimed_bytes, "released unsubmitted upload buffers");
             }
         }
-        self.last_ref = 0;
+        self.pinned.fill(0);
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -818,23 +824,27 @@ pub(crate) fn submitted_as(this: This) -> This {
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+    let mut slots: Vec<(usize, Arc<Recording>)> = Vec::new();
     let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
             out.push(l);
-            slots.push(None);
             continue;
         }
         let front = front(l);
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
+        if let Some(recording) = &front.recording {
+            if recording.done() {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+            } else {
                 pending.push(recording.clone());
+                slots.push((out.len(), recording.clone()));
+                out.push(std::ptr::null());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
         }
     }
     if !pending.is_empty() {
@@ -854,11 +864,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         promoted.push(r);
                     }
                 }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
+                let mut promoted = promoted.into_iter();
+                first_claimed = promoted.next();
+                for r in promoted.rev() {
+                    ready.push_front(r);
                 }
             }
         }
@@ -899,20 +908,20 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
-                let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
-                }
-            }
+    // Completed lists need no Arc clone or second output allocation. Only
+    // compact if a translation ended without producing a back list.
+    let mut removed = 0;
+    for (index, recording) in slots {
+        let back = recording.back();
+        if back.is_null() {
+            out.remove(index - removed);
+            removed += 1;
+        } else {
+            out[index - removed] = back;
         }
     }
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
-    final_out
+    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1237,7 +1246,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let f = front(this);
-    if !f.closed && f.recording.is_some() && f.last_ref != pipeline as usize {
+    if !f.closed && f.recording.is_some() && f.pinned[Front::pin_slot(pipeline as usize)] != pipeline as usize {
         crate::pipeline::prefetch_bind(pipeline);
     }
     record_pipeline(this, pipeline);

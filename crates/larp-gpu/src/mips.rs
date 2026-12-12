@@ -480,11 +480,12 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
     bytes: usize,
+    limit: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0, limit: POOL_BYTES }
     }
 
     /// A block of `class` given back before.
@@ -497,7 +498,7 @@ impl Pool {
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+        if self.bytes + cap > self.limit {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
@@ -508,6 +509,43 @@ impl Pool {
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Called by the once-per-second sweep. Only idle blocks can be trimmed.
+/// Reduce the pool gradually, preferring the largest size classes, with
+/// separate low and recovery thresholds to avoid chasing brief spikes.
+pub(crate) fn trim_read_pool(available: Option<u64>) {
+    let Some(free) = available else { return };
+    let mut release = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if free < 1536 << 20 {
+            pool.limit = 32 << 20;
+        } else if free >= 2560 << 20 {
+            pool.limit = POOL_BYTES;
+        }
+        let goal = pool.limit.max(pool.bytes.saturating_sub(16 << 20));
+        for class in (0..POOL_CLASSES).rev() {
+            if pool.bytes <= goal || release.len() >= 64 {
+                break;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            while pool.bytes > goal && release.len() < 64 {
+                let Some(at) = pool.take(class, cap) else { break };
+                release.push((at, cap));
+            }
+        }
+    }
+    for (at, cap) in release {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: take removed this unused allocation from its unique pool
+        // slot. The layout matches Memory::for_read for this class.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
+
+pub(crate) fn read_pool_bytes() -> usize {
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -2074,7 +2112,8 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let reserve = streaming_reserve(f.used, f.target(), f.reserve(), self.limit);
+        let asked = f.used.saturating_add(reserve).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -2134,6 +2173,28 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// On small cards a moving scene can eject the whole reuse cache while
+/// still under target. Let a small, bounded part of the reserve serve
+/// repeat reads. Restore the full reserve before reaching the target.
+fn streaming_reserve(used: u64, target: u64, reserve: u64, limit: u64) -> u64 {
+    if target > 6 << 30 {
+        return reserve;
+    }
+    let allowance = (target.saturating_sub(used) / 2).min(32 << 20).min(limit);
+    reserve.saturating_sub(allowance)
+}
+
+#[test]
+fn reserve_returns_before_overcommit_and_respects_an_empty_cache() {
+    let mb = 1u64 << 20;
+    let reserve = |used, cap| streaming_reserve(used * mb, 5000 * mb, 320 * mb, cap * mb) / mb;
+    assert_eq!(reserve(4900u64, 128u64), 288);
+    assert_eq!(reserve(4990, 128), 315);
+    assert_eq!(reserve(5000, 128), 320);
+    assert_eq!(reserve(5100, 128), 320);
+    assert_eq!(reserve(4800, 0), 320);
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
