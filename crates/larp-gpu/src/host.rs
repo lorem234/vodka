@@ -428,6 +428,12 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // Multiple upload producers can interleave disjoint writes. Once
+        // sorted, those destinations need no priority queue or split points.
+        if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
+            spans.extend(buffer.iter().map(|&(_, from, copy, to)| CopySpan { copy, from, to }));
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -465,6 +471,13 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 #[cfg(test)]
 mod copy_span_tests {
     use super::copy_spans;
+
+    #[test]
+    fn out_of_order_disjoint_copies_keep_source_indices_across_buffers() {
+        let uploads = [(2, 16, 8), (1, 0, 4), (2, 0, 16), (1, 2, 5), (2, 12, 0)];
+        let plan: Vec<_> = copy_spans(uploads.into_iter()).iter().map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(plan, [(1, 0, 2), (3, 2, 7), (2, 0, 16), (0, 16, 24)]);
+    }
 
     #[test]
     fn batches_match_uploads_applied_in_order() {
@@ -1151,6 +1164,10 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 // One sample per submission, never per draw. The last five phases exclude
 // flight settlements just like the frame line's preparation time.
 static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+// Nonoverlapping portions of the early and late drains. Counter updates
+// are once per submission, even for thousands of individual copies.
+static DRAIN_US: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static COPY_PATH_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -1957,6 +1974,7 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
 const DIRTY_GPU_WRITES: u16 = 1 << 14;
+const DIRTY_OPEN_USES: u16 = 1 << 15;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -7552,11 +7570,13 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let planning = std::time::Instant::now();
         let upload = |index: usize| copies[index].upload();
         let plan = copy_stream::prepare(copies.len(), upload);
         if plan.is_empty() {
             return;
         }
+        let encoding = std::time::Instant::now();
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for the copy queue"));
         };
@@ -7572,7 +7592,12 @@ impl Host {
                     counts[2 * copy.class as usize + 1] += len;
                 });
                 list.Close()?;
+                let submitting = std::time::Instant::now();
                 crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                let path = [encoding - planning, submitting - encoding, submitting.elapsed()];
+                for (counter, elapsed) in COPY_PATH_US.iter().zip(path) {
+                    counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                }
                 Ok(())
             })
         };
@@ -10341,6 +10366,7 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
+        let early_heap = started.elapsed();
         if !own {
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
@@ -10351,6 +10377,7 @@ impl Host {
             }
             self.signal_copies();
         }
+        let early_buffers = started.elapsed();
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -10590,6 +10617,7 @@ impl Host {
         let through_flush = started.elapsed().saturating_sub(settled);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
+        let pieces_done = started.elapsed().saturating_sub(settled);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -10597,6 +10625,7 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        let textures_done = started.elapsed().saturating_sub(settled);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10639,17 +10668,20 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        let objects_done = started.elapsed().saturating_sub(settled);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut());
         }
+        let small_done = started.elapsed().saturating_sub(settled);
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
+        let heap_done = started.elapsed().saturating_sub(settled);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -10685,6 +10717,20 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        let drains = [
+            early_heap,
+            early_buffers.saturating_sub(early_heap),
+            through_watch.saturating_sub(early_buffers),
+            pieces_done.saturating_sub(through_flush),
+            textures_done.saturating_sub(pieces_done),
+            objects_done.saturating_sub(textures_done),
+            small_done.saturating_sub(objects_done),
+            heap_done.saturating_sub(small_done),
+            through_uploads.saturating_sub(heap_done),
+        ];
+        for (counter, elapsed) in DRAIN_US.iter().zip(drains) {
+            counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        }
         let phases = [
             started - locked,
             through_watch,
@@ -12830,6 +12876,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.mark_dirty(DIRTY_OPEN_USES);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -12847,6 +12894,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_dirty(DIRTY_OPEN_USES) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -14363,6 +14413,11 @@ impl Meter {
         });
         let [thin_ms, setup_ms, early_ms, lists_ms, flush_ms, uploads_ms, card_ms] =
             PREP_PHASE_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [first_heap, buffers, watch, pieces, textures, objects, small, last_heap, signals] =
+            DRAIN_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [plan, encode, execute] =
+            COPY_PATH_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [collect, pack, writers, issue] = crate::heapfeed::drain_times(frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -14631,6 +14686,12 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            tracing::info!(
+                "upload ms/frame first_heap={first_heap:.2} buffers={buffers:.2} watch={watch:.2} \
+                 pieces={pieces:.2} textures={textures:.2} objects={objects:.2} small={small:.2} \
+                 last_heap={last_heap:.2} signals={signals:.2} heap_collect={collect:.2} heap_pack={pack:.2} \
+                 heap_writers={writers:.2} heap_issue={issue:.2} copy_plan={plan:.2} copy_encode={encode:.2} copy_execute={execute:.2}"
+            );
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -16954,6 +17015,7 @@ mod lazy_touch_and_submit_tests {
             (DIRTY_NAMED, DIRTY_ENTRIES),
             (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS),
             (DIRTY_GPU_WRITES, DIRTY_CARD_DECLARED),
+            (DIRTY_OPEN_USES, DIRTY_GPU_WRITES),
         ] {
             for first in [a, b] {
                 mark_fields(&dirty, DIRTY_SCRATCH);

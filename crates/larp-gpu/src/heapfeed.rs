@@ -1178,10 +1178,13 @@ struct SubmitCoalescer {
     writes: Vec<ShardedSmallWrite>,
     overlap_writes: Vec<ShardedSmallWrite>,
     scratch_pool: Vec<Vec<u8>>,
+    small_pool: [Vec<ShardedSmallWrite>; SHARDS_MADE],
+    queue_pool: [Vec<Queued>; SHARDS_MADE],
     blocks: Vec<CoalescedBlock>,
     block_buf: Vec<u8>,
     skip_ranges: Vec<(usize, usize)>,
     conflict_seqs: Vec<u64>,
+    runs: Vec<WriteRun>,
     cards_own_gen: u64,
     cards_own: Option<Arc<Vec<(usize, usize)>>>,
 }
@@ -1191,10 +1194,13 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
+    small_pool: [const { Vec::new() }; SHARDS_MADE],
+    queue_pool: [const { Vec::new() }; SHARDS_MADE],
     blocks: Vec::new(),
     block_buf: Vec::new(),
     skip_ranges: Vec::new(),
     conflict_seqs: Vec::new(),
+    runs: Vec::new(),
     cards_own_gen: 0,
     cards_own: None,
 });
@@ -1245,6 +1251,14 @@ fn build_skip_ranges(
     out.truncate(write + 1);
 }
 
+// A connected component of strictly overlapping small writes. Touching
+// ranges remain separate because they can straddle a queued write's edge.
+struct WriteRun {
+    start: u64,
+    end: u64,
+    blocked_to: u64,
+}
+
 /// Partitions `writes` in-place into:
 /// - `writes` (clean): small writes strictly disjoint from every large write in
 ///   `queued` AND from every write moved to `overlap_out`. These commute with
@@ -1254,29 +1268,46 @@ fn build_skip_ranges(
 ///   in `queued` (or another write in `overlap_out`), with the conflicting large
 ///   writes' sorted `seq` boundaries written to `conflict_seqs`.
 fn partition_overlapping_small_writes(
-    queued: &[Queued],
+    queued: impl Iterator<Item = (u64, u64, u64)>,
     writes: &mut Vec<ShardedSmallWrite>,
     small_min: u64,
     small_max: u64,
     overlap_out: &mut Vec<ShardedSmallWrite>,
     conflict_seqs: &mut Vec<u64>,
+    runs: &mut Vec<WriteRun>,
 ) {
     overlap_out.clear();
     conflict_seqs.clear();
-    if queued.is_empty() || writes.is_empty() {
+    runs.clear();
+    if writes.is_empty() {
         return;
     }
-    // First pass: check exact byte overlap (pad = 0) against large writes.
-    let mut conflict_spans: Vec<(u64, u64)> = Vec::new();
-    for q in queued {
-        let lo = q.at;
-        let hi = q.at.saturating_add(q.len);
-        if lo >= small_max || hi <= small_min {
-            continue;
+    let mut candidates = queued.filter(|&(lo, hi, _)| lo < hi && lo < small_max && hi > small_min).peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    // Coalescing needs this order too. Build the transitive closure once,
+    // instead of repeatedly scanning the remaining writes for each overlap.
+    writes.sort_unstable_by_key(|w| (w.at, w.seq));
+    for w in writes.iter() {
+        let end = w.at + u64::from(w.len);
+        if let Some(run) = runs.last_mut()
+            && w.at < run.end
+        {
+            run.end = run.end.max(end);
+        } else {
+            runs.push(WriteRun { start: w.at, end, blocked_to: 0 });
         }
-        if writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo) {
-            conflict_seqs.push(q.seq);
-            conflict_spans.push((lo, hi));
+    }
+    // Mark only the first run each large write meets. The sweep below
+    // carries its upper bound over every subsequent run it touches.
+    for (lo, hi, seq) in candidates {
+        let at = runs.partition_point(|r| r.end <= lo);
+        if let Some(run) = runs.get_mut(at)
+            && run.start < hi
+        {
+            run.blocked_to = run.blocked_to.max(hi);
+            conflict_seqs.push(seq);
         }
     }
     if conflict_seqs.is_empty() {
@@ -1284,25 +1315,20 @@ fn partition_overlapping_small_writes(
     }
     conflict_seqs.sort_unstable();
     conflict_seqs.dedup();
-    // Move any small write intersecting a conflicting large write into
-    // `overlap_out`, expanding `conflict_spans` to the union of moved small
-    // writes so transitive small-small overlaps stay in `overlap_out` too.
-    loop {
-        let before = overlap_out.len();
-        writes.retain(|w| {
-            let w_end = w.at + u64::from(w.len);
-            if conflict_spans.iter().any(|&(lo, hi)| w.at < hi && w_end > lo) {
-                overlap_out.push(*w);
-                conflict_spans.push((w.at, w_end));
-                false
-            } else {
-                true
-            }
-        });
-        if overlap_out.len() == before {
-            break;
+    let mut at = 0;
+    let mut blocked_to = 0;
+    writes.retain(|w| {
+        while runs[at].end <= w.at {
+            at += 1;
         }
-    }
+        let run = &runs[at];
+        blocked_to = blocked_to.max(run.blocked_to);
+        if run.start < blocked_to {
+            overlap_out.push(*w);
+            return false;
+        }
+        true
+    });
 }
 
 /// Coalesces a batch of `ShardedSmallWrite`s (all lying within one conflict-free
@@ -1630,20 +1656,20 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
     sc.writes.clear();
     let mut small_min = u64::MAX;
     let mut small_max = 0u64;
-    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
-        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    const { assert!(SHARDS_MADE <= MAX_SHARDS); }
+    let mut held: [_; SHARDS_MADE] =
+        std::array::from_fn(|i| shards[i].lock().unwrap_or_else(|e| e.into_inner()));
     let generation = next_generation();
-    let mut queues = Vec::with_capacity(held.len());
     for (idx, s) in held.iter_mut().enumerate() {
         if !s.queued.is_empty() {
-            let q = std::mem::take(&mut s.queued);
-            take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
-            queues.push(q);
+            let q = &mut sc.queue_pool[idx];
+            std::mem::swap(&mut s.queued, q);
+            take_queued_pieces(q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
         }
         if !s.pending_small.is_empty() {
             std::mem::swap(&mut s.scratch, &mut sc.scratch_pool[idx]);
             s.scratch.clear();
-            sc.writes.extend(s.pending_small.drain(..));
+            std::mem::swap(&mut s.pending_small, &mut sc.small_pool[idx]);
             small_min = small_min.min(s.pending_min_at);
             small_max = small_max.max(s.pending_max_end);
             s.pending_min_at = u64::MAX;
@@ -1651,18 +1677,32 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
         }
     }
     drop(held);
-    merge_in_seq(feed_queued, queues, |q| q.seq);
+    // No metadata copying, growing or sorting while all producers are locked.
+    // Return empty vectors on the next swap, discarding unusually large ones.
+    sc.writes.reserve(sc.small_pool.iter().map(Vec::len).sum());
+    for pending in &mut sc.small_pool {
+        sc.writes.append(pending);
+        if pending.capacity() > 8192 {
+            *pending = Vec::new();
+        }
+    }
+    feed_queued.reserve(sc.queue_pool.iter().map(Vec::len).sum());
+    merge_in_seq(feed_queued, sc.queue_pool.iter_mut().map(|q| q.drain(..)), |q| q.seq);
+    for q in &mut sc.queue_pool {
+        if q.capacity() > 2048 {
+            *q = Vec::new();
+        }
+    }
     (generation, small_min, small_max)
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
-fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
-    let mut any = false;
+fn merge_in_seq<T, Q: IntoIterator<Item = T>>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Q>, seq: impl Fn(&T) -> u64) {
+    let before = into.len();
     for q in queues {
-        any |= !q.is_empty();
         into.extend(q);
     }
-    if any {
+    if into.len() != before && !into.is_sorted_by_key(&seq) {
         into.sort_unstable_by_key(|x| seq(x));
     }
 }
@@ -1678,7 +1718,7 @@ struct Pending {
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        finish_writer(self.writer);
     }
 }
 
@@ -1699,9 +1739,38 @@ fn outside_lock() -> bool {
 
 /// The queue's generation: moved on by each submission that takes the queue.
 static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Writers still taking bytes, by the parity of their generation.
-static WRITING: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+// Only the serialized submission thread waits on the drained generation.
+// No more writers can join it after take_all has switched generations
+// under all shard locks. Use one bit of the count to request a wakeup.
+const PARKED: usize = 1 << (usize::BITS - 1);
+
+#[inline]
+fn finish_writer(writers: &std::sync::atomic::AtomicUsize) {
+    if writers.fetch_sub(1, Ordering::Release) == PARKED + 1 {
+        crate::fence::wake_address(writers.as_ptr().cast());
+    }
+}
+
+fn wait_for_shard(writers: &std::sync::atomic::AtomicUsize) {
+    // Register and sample the count in one operation. A completion before
+    // registration leaves zero, and a completion after it wakes the waiter.
+    let mut observed = writers.fetch_or(PARKED, Ordering::AcqRel) | PARKED;
+    while observed != PARKED {
+        // SAFETY: the count and comparison are aligned, live usize values.
+        // A bounded wait also covers an unavailable OS wake function. Never
+        // use the bytes until the acquire load observes all writers done.
+        unsafe {
+            crate::fence::wait_on_address(
+                writers.as_ptr().cast(),
+                std::ptr::from_ref(&observed).cast(),
+                std::mem::size_of::<usize>(),
+                1,
+            );
+        }
+        observed = writers.load(Ordering::Acquire);
+    }
+    writers.fetch_and(!PARKED, Ordering::Release);
+}
 
 fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
@@ -1710,25 +1779,21 @@ fn next_generation() -> usize {
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
-    let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
     let mut since = None;
-    while busy() {
-        spins += 1;
-        if spins < 64 {
+    for shard in &SHARD_WRITING[..SHARDS_MADE] {
+        let writers = &shard.0[generation];
+        if writers.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        since.get_or_insert_with(std::time::Instant::now);
+        for _ in 0..64 {
+            if writers.load(Ordering::Acquire) == 0 {
+                break;
+            }
             std::hint::spin_loop();
-        } else if spins < 320 {
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::yield_now();
-        } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
-            // a higher-priority submitting thread cannot starve a lower-priority
-            // title thread that is finishing its copy (@recompdev / issue #266).
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if writers.load(Ordering::Acquire) != 0 {
+            wait_for_shard(writers);
         }
     }
     if let Some(since) = since {
@@ -3176,6 +3241,12 @@ fn take_queued_pieces<T>(
     }
 }
 
+static DRAIN_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn drain_times(frames: f64) -> [f64; 4] {
+    DRAIN_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames)
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
@@ -3185,6 +3256,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let collecting = std::time::Instant::now();
     let mut queued = SPARE.take();
     let mut made = None;
     let (mut guard, held) = loop {
@@ -3218,6 +3290,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     });
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
+    let packing = std::time::Instant::now();
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
@@ -3240,12 +3313,19 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             block_buf,
             skip_ranges,
             conflict_seqs,
+            runs,
             cards_own,
             ..
         } = &mut *sc;
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
-        partition_overlapping_small_writes(&queued, writes, small_min, small_max, overlap_writes, conflict_seqs);
+        partition_overlapping_small_writes(
+            queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
+            writes, small_min, small_max, overlap_writes, conflict_seqs, runs,
+        );
+        if runs.capacity() > 16_384 {
+            *runs = Vec::new();
+        }
         if !writes.is_empty() {
             // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
             // spans into non-bridgeable barriers so every clean small write gets
@@ -3331,7 +3411,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     drop(sc);
     drop(made);
+    let waiting = std::time::Instant::now();
     writers_done(generation);
+    let issuing = std::time::Instant::now();
     if queued.is_empty() {
         SPARE.set(queued);
         return;
@@ -3381,6 +3463,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         }
     }
     SPARE.set(queued);
+    let stages = [packing - collecting, waiting - packing, issuing - waiting, issuing.elapsed()];
+    for (counter, elapsed) in DRAIN_US.iter().zip(stages) {
+        counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -3403,6 +3489,86 @@ mod staged_tests {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn sorted_components_match_byte_overlap_closure_and_keep_touching_writes_separate() {
+        let mut runs = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut moved = Vec::new();
+        let mut seed = 35u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for case in 0..300 {
+            let mut small: Vec<_> = (0..case % 51).map(|i| ShardedSmallWrite {
+                at: next() % 192, seq: i * 2, len: (1 + next() % 13) as u16, shard: 0, scratch_off: 0,
+            }).collect();
+            let mut large: Vec<_> = (0..case % 11).map(|i| {
+                let at = next() % 240;
+                (at, at + 1 + next() % 33, i * 2 + 1)
+            }).collect();
+            if case == 1 {
+                // Reverse chain, two adjacent components and a large write
+                // spanning both the first component and an isolated write.
+                small = [20, 16, 12, 8, 4, 0, 25, 30].into_iter().enumerate().map(|(i, at)| {
+                    ShardedSmallWrite { at, seq: i as u64, len: 5, shard: 0, scratch_off: 0 }
+                }).collect();
+                large = vec![(21, 27, 7), (1, 2, 3), (35, 37, 11)];
+            }
+            let intersects = |w: &ShardedSmallWrite, lo, hi| w.at < hi && lo < w.at + u64::from(w.len);
+            let mut expected_seqs: Vec<_> = large.iter().filter_map(|&(a, b, seq)| {
+                small.iter().any(|w| intersects(w, a, b)).then_some(seq)
+            }).collect();
+            expected_seqs.sort_unstable();
+            let mut expected = Vec::new();
+            let mut spans = large.clone();
+            let mut clean = small.clone();
+            loop {
+                let before = clean.len();
+                clean.retain(|w| {
+                    if spans.iter().any(|&(a, b, _)| intersects(w, a, b)) {
+                        expected.push(*w);
+                        spans.push((w.at, w.at + u64::from(w.len), w.seq));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if clean.len() == before { break; }
+            }
+            let min = small.iter().map(|w| w.at).min().unwrap_or(u64::MAX);
+            let max = small.iter().map(|w| w.at + u64::from(w.len)).max().unwrap_or(0);
+            partition_overlapping_small_writes(large.into_iter(), &mut small, min, max, &mut moved, &mut conflicts, &mut runs);
+            for group in [&mut small, &mut clean, &mut moved, &mut expected] {
+                group.sort_unstable_by_key(|w| w.seq);
+            }
+            assert_eq!(small, clean);
+            assert_eq!(moved, expected);
+            assert_eq!(conflicts, expected_seqs);
+        }
+    }
+
+    #[test]
+    fn writer_completion_handles_both_sides_of_wait_registration_and_reuse() {
+        use std::sync::atomic::AtomicUsize;
+        let writers = AtomicUsize::new(1);
+        finish_writer(&writers);
+        wait_for_shard(&writers);
+        assert_eq!(writers.load(Ordering::Acquire), 0);
+        writers.store(2, Ordering::Release);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| wait_for_shard(&writers));
+            while writers.load(Ordering::Acquire) & PARKED == 0 {
+                std::thread::yield_now();
+            }
+            finish_writer(&writers);
+            assert_eq!(writers.load(Ordering::Acquire), PARKED + 1);
+            finish_writer(&writers);
+            waiter.join().unwrap();
+        });
+        assert_eq!(writers.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
