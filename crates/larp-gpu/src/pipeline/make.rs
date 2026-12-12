@@ -174,6 +174,7 @@ fn extra_retention(variant: bool) -> bool {
 static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static DRAWN_RECHECK: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(tier: u8) -> bool {
@@ -187,6 +188,11 @@ fn preload_allowed_for(tier: u8) -> bool {
         &PRELOAD_UNSEEN_EXHAUSTED
     };
     if exhausted.load(Ordering::Relaxed) {
+        // A transient loading spike must not disable prefetch for the
+        // entire drive. Probe only the drawn tier and use 256 MiB hysteresis.
+        if tier == TIER_DRAWN && retry_drawn_preload(floor) {
+            return true;
+        }
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -195,19 +201,38 @@ fn preload_allowed_for(tier: u8) -> bool {
         let headroom = avail_memory_headroom();
         if !headroom_allows_preload(headroom, floor) {
             if !exhausted.swap(true, Ordering::Relaxed) {
+                if tier == TIER_DRAWN {
+                    DRAWN_RECHECK.store(crate::frame::current().saturating_add(300), Ordering::Relaxed);
+                }
                 let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
                 tracing::info!(
                     tier,
                     floor_mb = floor >> 20,
                     avail_commit_mb = commit_mb,
                     avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
+                    "pipelines: RAM headroom reached preload safety floor; pausing speculative retention"
                 );
             }
             PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
+    true
+}
+
+fn retry_drawn_preload(floor: u64) -> bool {
+    let frame = crate::frame::current();
+    let next = DRAWN_RECHECK.load(Ordering::Relaxed);
+    if frame < next || DRAWN_RECHECK.compare_exchange(
+        next, frame.saturating_add(300), Ordering::Relaxed, Ordering::Relaxed,
+    ).is_err() {
+        return false;
+    }
+    if !headroom_allows_preload(avail_memory_headroom(), floor.saturating_add(256 << 20)) {
+        return false;
+    }
+    PRELOAD_DRAWN_EXHAUSTED.store(false, Ordering::Relaxed);
+    tracing::info!("pipelines: RAM headroom recovered, resuming drawn pipeline retention");
     true
 }
 
@@ -311,12 +336,11 @@ impl Pending {
     }
 
     fn should_preload_keep(&self) -> bool {
-        if self.computes() {
+        if self.computes() || self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
         let tier = self.preload_tier();
-        (tier != TIER_NONE && preload_allowed_for(tier))
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+        (tier != TIER_NONE && preload_allowed_for(tier)) || extra_retention(self.base.is_some())
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -671,6 +695,24 @@ pub(crate) fn waiting() -> u64 {
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
+}
+
+/// Start only cold, synchronous graphics binds in lazy mode. Leave the
+/// actual first-use frame, persistent draw history and wait policy to ready().
+pub(super) fn prefetch_bind(p: &Arc<Pending>) {
+    if p.made.get().is_some() || !lazy_pipelines() || p.computes()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.is_async_geometry() || p.shaders.is_empty()
+        || super::skipped_shader(&p.shaders).is_some() || !workers()
+    {
+        return;
+    }
+    // The normal RAM floor still applies to speculative retention. Cap
+    // speculative work so it cannot flood the queue during a scene change.
+    if waiting() < 4 && preload_allowed_for(TIER_DRAWN) {
+        p.mark_preload_drawn();
+        start(p, REQUESTED);
+    }
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);

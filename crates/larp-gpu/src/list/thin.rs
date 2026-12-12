@@ -180,6 +180,9 @@ fn release_refs(refs: Vec<usize>) {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    // The command stream only borrows addresses. Keep ownership even if
+    // reset/drop discards the words before a translator sees them.
+    uploads: Vec<Vec<u8>>,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -228,6 +231,17 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        if !self.uploads.is_empty() {
+            static CANCELLED: AtomicU64 = AtomicU64::new(0);
+            static BYTES: AtomicU64 = AtomicU64::new(0);
+            let bytes = self.uploads.iter().map(|v| v.len() as u64).sum::<u64>();
+            self.uploads.clear();
+            let reclaimed_bytes = BYTES.fetch_add(bytes, Relaxed) + bytes;
+            let cancelled = CANCELLED.fetch_add(1, Relaxed) + 1;
+            if cancelled.is_power_of_two() {
+                tracing::info!(cancelled, reclaimed_bytes, "released unsubmitted upload buffers");
+            }
+        }
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -289,14 +303,12 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
+        let uploads = std::mem::take(&mut self.uploads);
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            inner.chunks.push_back((words, uploads));
+            inner.refs.append(&mut self.refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -459,7 +471,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<(Vec<u64>, Vec<Vec<u8>>)>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
@@ -582,10 +594,7 @@ impl Recording {
                         let Some(next_chunk) = next_chunk else {
                             return;
                         };
-                        prev = Some((next_chunk, false));
-                        // Re-enter with `next_chunk` already popped below.
-                        let (c, _) = prev.take().unwrap();
-                        (c, false)
+                        (next_chunk, false)
                     } else {
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
@@ -621,8 +630,21 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
-            prev = Some((chunk, closed));
+            let (words, uploads) = chunk;
+            let (_calls, closed) = translate(back, &words, &self.abandoned);
+            // RESET clears the back list. Transfer after it, before publishing
+            // completion, once per chunk instead of locking for every block.
+            if !uploads.is_empty() {
+                // SAFETY: the recording owns this back list while translating.
+                let list = unsafe { &*back.cast::<List>() };
+                let mut blocks = list.uploads.lock().unwrap_or_else(|e| e.into_inner());
+                if blocks.is_empty() {
+                    *blocks = uploads;
+                } else {
+                    blocks.extend(uploads);
+                }
+            }
+            prev = Some((words, closed));
         }
     }
 }
@@ -630,7 +652,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        let mut words = std::mem::take(&mut inner.kept);
+        words.extend(inner.chunks.drain(..).map(|(words, _)| words));
+        give_back(words);
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -1076,7 +1100,7 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE record_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -1183,10 +1207,6 @@ extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _fl
     list_reset(this, allocator, pipeline)
 }
 
-/// A block handed out by [`allocate_upload`]: ours until the list of ours
-/// takes it (its stream's `UPLOAD`).
-struct Upload(Vec<u8>, u64, u64);
-
 /// As [`super::allocate_upload`]: the block is made now (the title writes
 /// it at once); the list of ours keeps it and its state is told its range
 /// in order.
@@ -1210,9 +1230,17 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return place;
     }
     // (Moving the vector keeps its heap block where it is.)
-    let upload = Box::new(Upload(block, place as u64, size));
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    f.uploads.push(block);
+    f.put(UPLOAD, &[place as u64, size]);
     place
+}
+
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let f = front(this);
+    if !f.closed && f.recording.is_some() && f.last_ref != pipeline as usize {
+        crate::pipeline::prefetch_bind(pipeline);
+    }
+    record_pipeline(this, pipeline);
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -1495,11 +1523,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            let (place, size) = (w[0], w[1]);
             // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
-            back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+            let back = unsafe { &*list.cast::<List>() };
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
             }
@@ -1863,6 +1889,21 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    #[test]
+    fn resetting_before_handover_discards_uploads() {
+        let mut list = closed_list();
+        let this: This = (&*list as *const List).cast();
+        list.thin.begin(0, std::ptr::null());
+        for _ in 0..3 {
+            let place = super::allocate_upload(this, 1024, 256);
+            assert!(!place.is_null());
+            assert_eq!(place as usize % 256, 0);
+        }
+        assert_eq!(list.thin.uploads.len(), 3);
+        list.thin.begin(0, std::ptr::null());
+        assert!(list.thin.uploads.is_empty());
     }
 
     #[test]

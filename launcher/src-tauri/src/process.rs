@@ -281,6 +281,24 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+// Opt in per runtime directory. Leave global settings and any explicit
+// diagnostic overrides alone. Reserve CPU time for title and streaming work
+// on the 4P+4E laptop and reduce the idle page cache on its 16 GB host.
+fn laptop_defaults(child: &mut Command, root: &Path) {
+    if root.join("series-s-4050.txt").is_file() {
+        for (key, value) in [
+            ("LARP_THIN_THREADS", "4"),
+            ("LARP_THIN_PRIORITY", "normal"),
+            ("LARP_DEFER_LISTS", "auto"),
+            ("LARP_ARENA_KEEP", "96"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                child.env(key, value);
+            }
+        }
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -303,6 +321,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if kind == Kind::Play {
+        laptop_defaults(&mut child, root);
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }

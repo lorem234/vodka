@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1213,17 +1212,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
         return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
-                }
-                let mut data = vec![0; size];
+            if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title)) {
+                // Do the blocking read before opening the title's guarded pages.
+                let mut data = ReadScratch::new(size);
                 read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
-            })
+                return into_destination(request, into, size, |out| {
+                    out.copy_from_slice(&data);
+                    Ok(size)
+                });
+            }
+            // Owned transient mip buffers are ordinary memory. Read straight
+            // into them, retaining the bounds checks and zero-tail handling.
+            into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
@@ -1299,13 +1300,13 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<ReadSource, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = ReadScratch::new(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        packed.len = n;
+        return Ok(ReadSource::File(packed));
     }
     Ok(source)
 }
@@ -1441,19 +1442,103 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+// Two buffers cover concurrent file input and the zlib -> BCPack intermediate.
+// No TLS borrow spans an I/O operation or a call back into the GPU layer.
+const SCRATCH_LIMIT: usize = 2 << 20;
+thread_local! {
+    static READ_BUFFERS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ReadScratch {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl ReadScratch {
+    fn new(len: usize) -> Self {
+        let mut bytes = if len <= SCRATCH_LIMIT {
+            READ_BUFFERS.with_borrow_mut(|pool| pool.pop()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if bytes.len() < len {
+            bytes.reserve_exact(len - bytes.len());
+            bytes.resize(len, 0);
+        }
+        Self { bytes, len }
+    }
+}
+
+impl Drop for ReadScratch {
+    fn drop(&mut self) {
+        if (1..=SCRATCH_LIMIT).contains(&self.bytes.capacity()) {
+            READ_BUFFERS.with_borrow_mut(|pool| {
+                if pool.len() < 2 {
+                    pool.push(std::mem::take(&mut self.bytes));
+                }
+            });
+        }
+    }
+}
+
+impl std::ops::Deref for ReadScratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for ReadScratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len]
+    }
+}
+
+enum ReadSource {
+    Memory(&'static [u8]),
+    File(ReadScratch),
+}
+
+impl std::ops::Deref for ReadSource {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::File(bytes) => bytes,
+        }
+    }
+}
+
+#[test]
+fn scratch_reuses_storage_but_exposes_only_the_current_read() {
+    let mut first = ReadScratch::new(8192);
+    first.fill(17);
+    let ptr = first.as_ptr();
+    let second = ReadScratch::new(32);
+    assert_ne!(ptr, second.as_ptr());
+    drop(first);
+    let small = ReadScratch::new(17);
+    assert_eq!(small.as_ptr(), ptr);
+    assert_eq!(small.len(), 17);
+    drop(small);
+    drop(second);
+    drop(ReadScratch::new(SCRATCH_LIMIT + 1));
+    READ_BUFFERS.with_borrow(|pool| {
+        assert!(pool.len() <= 2 && pool.iter().all(|v| v.capacity() <= SCRATCH_LIMIT));
+    });
+}
+
+fn read_source(request: &Request) -> Result<ReadSource, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(ReadSource::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ReadScratch::new(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(ReadSource::File(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

@@ -783,6 +783,20 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// A deferred list can be several milliseconds ahead of translation. Give
+/// workers that lead time without waiting or recording a draw on a mere bind.
+pub(crate) fn prefetch_bind(this: This) {
+    // SAFETY: the caller holds a live COM object for the duration of the bind.
+    // Check the table before reading fields beyond the common header.
+    if this.is_null() || unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.bound.load(std::sync::atomic::Ordering::Relaxed) && !p.builder {
+        make::prefetch_bind(&p.host);
+    }
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -790,7 +804,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();

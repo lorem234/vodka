@@ -424,8 +424,8 @@ fn texture_heap_room() -> u64 {
     })
 }
 
-/// Frames between two [`summary`] lines (about half a minute at 30).
-const SUMMARY_FRAMES: u64 = 900;
+/// Sample every ten seconds at 30 FPS so short drives show memory trends.
+const SUMMARY_FRAMES: u64 = 300;
 
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
@@ -450,6 +450,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        private_commit_mb = mb(crate::host::private_bytes()),
+        private_resident_mb = mb(crate::host::private_resident()),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
