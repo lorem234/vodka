@@ -2878,6 +2878,34 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// On small cards a few more constants past 256 KiB used to pin another
+/// 4 MiB for each list in flight. Allow one intermediate chunk, then grow
+/// at the normal rate for heavy lists. Only scratch_at's pooled path calls
+/// this, after alignment and the oversized-request check.
+fn scratch_chunk_size(previous: Option<u64>, len: u64, small_card: bool) -> u64 {
+    match previous {
+        None if len <= SCRATCH_FIRST => SCRATCH_FIRST,
+        None | Some(SCRATCH_FIRST) if small_card && len <= SCRATCH_MIDDLE => SCRATCH_MIDDLE,
+        _ => SCRATCH_CHUNK,
+    }
+}
+
+#[test]
+fn small_card_scratch_has_one_intermediate_step() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST, true), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256, true), SCRATCH_MIDDLE);
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_FIRST), 256, true), SCRATCH_MIDDLE);
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256, true), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_FIRST), 256, false), SCRATCH_CHUNK);
+    for previous in [None, Some(SCRATCH_FIRST), Some(SCRATCH_MIDDLE), Some(SCRATCH_CHUNK)] {
+        for len in [16, SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_MIDDLE + 16, SCRATCH_CHUNK] {
+            assert!(scratch_chunk_size(previous, len, true) >= len);
+        }
+    }
+}
+
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
@@ -12556,11 +12584,9 @@ impl HostList {
             at = 0;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            static SMALL_CARD: OnceLock<bool> = OnceLock::new();
+            let small = *SMALL_CARD.get_or_init(|| (1..=(6u64 << 30)).contains(&host.adapter_memory()));
+            let size = scratch_chunk_size(s.chunks.last().map(|c| c.1), len, small);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;

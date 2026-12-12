@@ -1097,18 +1097,25 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
+    let (mut end, mut before, mut twice) = (to, 0, false);
+    // A sequential read normally extends the last range in place. Only
+    // remove entries whose start moves left, without a temporary Vec
+    // under the global mip lock.
+    while let Some((&s, e)) = landed.range_mut(..=to).next_back() {
+        if *e < from {
+            break;
+        }
+        twice |= s < to && *e > from;
+        before += *e - s;
+        end = end.max(*e);
+        if s <= from {
+            *e = end;
+            return (end - s - before, twice);
+        }
         landed.remove(&s);
-        twice |= s < to && e > from;
-        before += e - s;
-        start = start.min(s);
-        end = end.max(e);
     }
-    landed.insert(start, end);
-    (end - start - before, twice)
+    landed.insert(from, end);
+    (end - from - before, twice)
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -1908,6 +1915,37 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Drops in one submission and frame become reusable together. The store
+/// lock serializes drops, so both counters are nondecreasing in this queue.
+#[derive(Default)]
+struct PendingDrops {
+    batches: VecDeque<(u64, u64, u64)>,
+    bytes: u64,
+}
+
+impl PendingDrops {
+    fn push(&mut self, started: u64, frame: u64, bytes: u64) {
+        self.bytes += bytes;
+        if let Some((last, at, total)) = self.batches.back_mut()
+            && (*last, *at) == (started, frame)
+        {
+            *total += bytes;
+        } else {
+            self.batches.push_back((started, frame, bytes));
+        }
+    }
+
+    fn expire(&mut self, finished: u64, frame: u64) {
+        while let Some(&(started, at, bytes)) = self.batches.front() {
+            if finished < started || frame.saturating_sub(at) < GOING_FRAMES {
+                break;
+            }
+            self.bytes -= bytes;
+            self.batches.pop_front();
+        }
+    }
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1931,9 +1969,8 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    /// Bytes dropped that the system may count still.
+    going: PendingDrops,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2028,8 +2065,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.going.expire(crate::host::finished(), frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2038,13 +2074,12 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + self.going.bytes;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2092,7 +2127,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.push(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -3626,7 +3661,40 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{GOING_FRAMES, PendingDrops, compaction_pressure, cover, kept_limit};
+
+    #[test]
+    fn drops_wait_for_both_frame_linger_and_submission_completion() {
+        let mut pending = PendingDrops::default();
+        pending.push(7, 20, 10);
+        pending.push(7, 20, 20);
+        pending.push(8, 20, 40);
+        pending.push(8, 21, 80);
+        assert_eq!(pending.batches.len(), 3);
+        pending.expire(7, 19 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 150);
+        pending.expire(7, 20 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 120);
+        pending.expire(8, 20 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 80);
+        pending.expire(8, 21 + GOING_FRAMES);
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.batches.is_empty());
+    }
+
+    #[test]
+    fn landed_reads_join_gaps_and_detect_repeated_bytes() {
+        let mut landed = std::collections::BTreeMap::new();
+        assert_eq!(cover(&mut landed, 0, 8), (8, false));
+        assert_eq!(cover(&mut landed, 8, 12), (4, false));
+        assert_eq!(cover(&mut landed, 20, 24), (4, false));
+        assert_eq!(cover(&mut landed, 16, 20), (4, false));
+        assert_eq!(cover(&mut landed, 12, 16), (4, false));
+        assert_eq!(cover(&mut landed, 4, 10), (0, true));
+        assert_eq!(cover(&mut landed, 32, 36), (4, false));
+        assert_eq!(cover(&mut landed, 22, 34), (8, true));
+        assert_eq!(landed.into_iter().collect::<Vec<_>>(), [(0, 36)]);
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {

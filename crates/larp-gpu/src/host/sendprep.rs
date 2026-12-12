@@ -178,7 +178,10 @@ struct Summary {
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
+    line: (&[(usize, usize)], &[(usize, usize, usize)]),
+) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
@@ -205,13 +208,12 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));
                     if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
+                        && super::touches_other(line.0, line.1, mine, from, to)
                     {
                         // This may update a GPU-visible copy during
                         // preparation, ahead of every list in the group.
                         s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                        for &(o, a, b) in line.1.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
                             s.writes.push((o, a.max(from), b.min(to)));
                         }
                     }
@@ -341,14 +343,16 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+    let mut counts = Vec::with_capacity(n);
+    let sums: Vec<Summary> = lists.iter().map(|&list| {
+        let mut count = 0;
+        let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
+        let mut summary = summary(hosts, (&written, &by_copy));
+        counts.push(count);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -732,6 +736,13 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    #[test]
+    fn null_lists_have_no_host_parts_or_preparation_weight() {
+        let lists = [std::ptr::null(); 2];
+        assert_eq!(quick_weight(&lists, 1), 0);
+        assert_eq!(summary(crate::list::host_lists_of(lists[0]), (&[], &[])).weight, 0);
     }
 
     #[test]
