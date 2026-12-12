@@ -2182,7 +2182,10 @@ fn streaming_reserve(used: u64, target: u64, reserve: u64, limit: u64) -> u64 {
     if target > 6 << 30 {
         return reserve;
     }
-    let allowance = (target.saturating_sub(used) / 2).min(32 << 20).min(limit);
+    // Count up to 96 MiB of real headroom against the additional reserve
+    // for cached textures. Preserve the separate DXGI margin and restore
+    // the full reserve as usage approaches the target.
+    let allowance = target.saturating_sub(used).saturating_sub(16 << 20).min(96 << 20).min(limit);
     reserve.saturating_sub(allowance)
 }
 
@@ -2190,8 +2193,10 @@ fn streaming_reserve(used: u64, target: u64, reserve: u64, limit: u64) -> u64 {
 fn reserve_returns_before_overcommit_and_respects_an_empty_cache() {
     let mb = 1u64 << 20;
     let reserve = |used, cap| streaming_reserve(used * mb, 5000 * mb, 320 * mb, cap * mb) / mb;
-    assert_eq!(reserve(4900u64, 128u64), 288);
-    assert_eq!(reserve(4990, 128), 315);
+    assert_eq!(reserve(4900u64, 128u64), 236);
+    assert_eq!(reserve(4990, 128), 320);
+    assert_eq!(reserve(4700, 128), 224);
+    assert_eq!(reserve(4700, 32), 288);
     assert_eq!(reserve(5000, 128), 320);
     assert_eq!(reserve(5100, 128), 320);
     assert_eq!(reserve(4800, 0), 320);
@@ -2323,6 +2328,8 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
 fn check_compaction() {
+    static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+    static SKIP_BLOCKED: AtomicUsize = AtomicUsize::new(0);
     static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *COMPACT_ALWAYS.get_or_init(|| {
         std::env::var("LARP_COMPACT_TEXTURES")
@@ -2330,6 +2337,10 @@ fn check_compaction() {
     });
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let frame = crate::frame::current();
+    if !always && !card_over && frame < NEXT_LOOK.load(Relaxed) {
+        return;
+    }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
@@ -2344,7 +2355,20 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        let start = std::time::Instant::now();
+        // Start at the emptiest heaps. If none can move, try the next
+        // group on the following pass instead of starving later heaps.
+        let first = SKIP_BLOCKED.load(Relaxed);
+        let first = if first < sparse.len() { first } else { 0 };
+        let end = (first + 4).min(sparse.len());
+        let (moved, refused) = compact(m, &sparse[first..end]);
+        SKIP_BLOCKED.store(if moved == 0 { end } else { 0 }, Relaxed);
+        drop(guard);
+        crate::host::note_hitch_us(crate::host::HITCH_COMPACT, start.elapsed().as_micros() as u64);
+        // Let previous copies retire before scanning every handle again.
+        // Above target the next frame can always compact immediately.
+        let delay = if refused != 0 && moved == 0 { 12 } else if refused != 0 { 6 } else { 3 };
+        NEXT_LOOK.store(frame.saturating_add(delay), Relaxed);
     }
 }
 
@@ -2356,8 +2380,11 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64]) -> (usize, u32) {
+    let Some(host) = crate::host::host() else { return (0, 0) };
+    // A move can reclaim space only in the heaps we actually drain.
+    // Avoid invalidating the entire reuse cache across all 64 candidates
+    // when just a few dozen moves are affordable in one frame.
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2407,7 +2434,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         })
         .map(|(_, g)| g)
         .collect();
-    order.sort_by_key(|g| g.rank);
+    order.sort_unstable_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
@@ -2438,6 +2465,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    (moved, refused)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):

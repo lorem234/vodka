@@ -1629,7 +1629,9 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_COMPACT: usize = 10;
+const HITCH_WATCH: usize = 11;
+static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -10381,7 +10383,9 @@ impl Host {
             ranges.clear();
             ranges.extend(spans.values().copied());
             SUBMIT_SPANS.set(spans);
+            let watch_start = std::time::Instant::now();
             crate::watch::ask_once(&ranges);
+            note_hitch_us(HITCH_WATCH, watch_start.elapsed().as_micros() as u64);
             // Steps planned for the card whose source the title wrote under
             // the flights' writes: off the plan, and if that blocks the
             // submission now, the wait it would have had before its steps
@@ -14293,6 +14297,8 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    watch_ms = format_args!("{:.1}", h_us[HITCH_WATCH] as f64 / 1e3),
+                    compact_ms = format_args!("{:.1}", h_us[HITCH_COMPACT] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"

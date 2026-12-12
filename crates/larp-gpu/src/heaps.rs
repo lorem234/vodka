@@ -130,9 +130,23 @@ fn heap_size() -> u64 {
 
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
 /// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
+fn card_heap_size(dedicated: u64) -> u64 {
+    // These allocations never exceed MOST. Keep them apart from upload
+    // heaps, whose ahead-of-time refill assumes at least two such pieces.
+    if dedicated != 0 && dedicated <= 6 << 30 { MOST } else { heap_size_for(dedicated) }
+}
+
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::Card => {
+            static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            if let Some(&size) = SIZE.get() {
+                return size;
+            }
+            let Some(host) = crate::host::host() else { return HEAP };
+            *SIZE.get_or_init(|| card_heap_size(host.adapter_memory()))
+        }
         _ => heap_size(),
     }
 }
@@ -554,7 +568,7 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(heap_size_of(Kind::Card), heap_size());
+        assert!(heap_size_of(Kind::Card) == heap_size() || heap_size_of(Kind::Card) == MOST);
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
@@ -574,6 +588,9 @@ mod tests {
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
         // (LarpCity PR #5691.)
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size(6 << 30), 32 << 20);
+        assert_eq!(card_heap_size(8 << 30), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size(0), HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);

@@ -233,12 +233,8 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
-
-/// Bands chosen since the start, for the pressure's periodic line.
-static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -327,7 +323,12 @@ impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
     /// Steps by one frame's figures; the new level if it changed.
+    #[cfg(test)]
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.step_with_room(s, 0)
+    }
+
+    fn step_with_room(&mut self, s: Sample, room: u64) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
@@ -354,7 +355,19 @@ impl Pressure {
             self.calm = 0;
             return None;
         }
-        self.calm += 1;
+        // At 18 FPS the old 450-frame hold took 25 seconds per level.
+        // Recover the middle band sooner after a temporary allocation
+        // spike, and the far band only with more headroom. Preserve
+        // the slow path and bounce penalty for real pool saturation.
+        let recovery = if self.level == CARD_OVER_MOST && room >= 96 << 20 {
+            6
+        } else if self.level == 1 && room >= 160 << 20 {
+            3
+        } else {
+            1
+        };
+        let credit = if s.pool_milli < 800 && !s.card_over { recovery } else { 1 };
+        self.calm = self.calm.saturating_add(credit);
         if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;
@@ -389,12 +402,15 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
+    let room = card.filter(|f| f.budget <= 6 << 30)
+        .map_or(0, |f| f.target().saturating_sub(f.used));
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step_with_room(Sample { refused, pool_milli, card_over }, room) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -409,7 +425,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
+    if let Some(f) = card {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
 }
@@ -785,6 +801,24 @@ mod tests {
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn small_card_restores_mid_distance_detail_only_after_sustained_room() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        let calm = Sample { refused: 0, pool_milli: 600, card_over: false };
+        for _ in 0..74 {
+            assert_eq!(p.step_with_room(calm, 100 << 20), None);
+        }
+        assert_eq!(p.step_with_room(calm, 100 << 20), Some(1));
+        for _ in 0..150 {
+            assert_eq!(p.step_with_room(calm, 100 << 20), None);
+        }
+        assert_eq!(p.level, 1);
+        let hot = Sample { card_over: true, ..calm };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES), [2]);
+        assert_eq!(p.calm, 0);
     }
 
     #[test]

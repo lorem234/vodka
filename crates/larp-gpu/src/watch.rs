@@ -579,6 +579,12 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
         .filter(|r| r.0 < r.1)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    if allow_singletons {
+        // Many suballocations in a draw batch share a 64 KiB page.
+        // Only one guard lookup and kernel reset is needed per range.
+        pieces.sort_unstable();
+        pieces.dedup();
+    }
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -591,7 +597,9 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
-    pieces.sort_unstable();
+    if !allow_singletons {
+        pieces.sort_unstable();
+    }
     let mut covered = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -614,14 +622,77 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
-        for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
-            }
-        }
+        return complete_coverage(&pieces, covered, ask_kernel);
     }
     covered
+}
+
+/// Merge the two sorted streams in one pass. Previously every successful
+/// singleton re-sorted all the covered pages while the submitter waited.
+fn complete_coverage(
+    pieces: &[(usize, usize)],
+    covered: Vec<(usize, usize)>,
+    mut ask: impl FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    if covered.len() == 1 && pieces.iter().all(|&(a, b)| covered[0].0 <= a && b <= covered[0].1) {
+        return covered;
+    }
+    fn append(out: &mut Vec<(usize, usize)>, (a, b): (usize, usize)) {
+        if let Some(tail) = out.last_mut() && a <= tail.1 {
+            tail.1 = tail.1.max(b);
+        } else {
+            out.push((a, b));
+        }
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
+    let mut ready = covered.into_iter().peekable();
+    for &(first, last) in pieces {
+        // Merge intervals beginning at or before this piece. Also absorb
+        // intervals made contiguous by earlier successful singletons.
+        while let Some(&range) = ready.peek() {
+            if range.0 > first && out.last().is_none_or(|tail| range.0 > tail.1) {
+                break;
+            }
+            append(&mut out, range);
+            ready.next();
+        }
+        if out.last().is_some_and(|&(a, b)| a <= first && last <= b) {
+            continue;
+        }
+        if ask(first, last) {
+            append(&mut out, (first, last));
+        }
+    }
+    for range in ready {
+        append(&mut out, range);
+    }
+    out
+}
+
+#[test]
+fn singleton_fallback_matches_repeated_merging_including_failed_queries() {
+    let pieces = [(1, 3), (2, 4), (2, 7), (8, 9), (10, 12), (12, 13), (14, 16), (17, 20)];
+    let batches = vec![(4, 7), (8, 10), (13, 14), (19, 25)];
+    for mask in 0u32..256 {
+        let mut expected = batches.clone();
+        let mut queries = Vec::new();
+        for (i, &(a, b)) in pieces.iter().enumerate() {
+            if !ahead_contains(&expected, a, b) {
+                queries.push((a, b));
+                if mask & (1 << i) != 0 {
+                    expected.push((a, b));
+                    merge_page_intervals(&mut expected);
+                }
+            }
+        }
+        let mut actual_queries = Vec::new();
+        let actual = complete_coverage(&pieces, batches.clone(), |a, b| {
+            actual_queries.push((a, b));
+            mask & (1 << pieces.binary_search(&(a, b)).unwrap()) != 0
+        });
+        assert_eq!(expected, actual);
+        assert_eq!(queries, actual_queries);
+    }
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
