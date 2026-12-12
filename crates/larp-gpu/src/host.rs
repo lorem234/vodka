@@ -1148,6 +1148,10 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+// One sample per submission, never per draw. The last five phases exclude
+// flight settlements just like the frame line's preparation time.
+static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -1636,6 +1640,9 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
+    if slot == HITCH_THIN_WAIT {
+        PREP_PHASE_US[0].fetch_add(us, Ordering::Relaxed);
+    }
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
@@ -1949,6 +1956,7 @@ const DIRTY_SCRATCH: u16 = 1 << 10;
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+const DIRTY_GPU_WRITES: u16 = 1 << 14;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -6592,9 +6600,11 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         );
     };
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+        if list.has_dirty(DIRTY_GPU_WRITES) {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    add(shadow, *address, *len);
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
@@ -10271,9 +10281,10 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
+        let mut setup = false;
         for r in runs {
             let repeat = r.repeat();
+            setup |= repeat.syncs;
             if repeat.again {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
@@ -10303,16 +10314,15 @@ impl Host {
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_SPANS: std::cell::RefCell<FastMap<usize, (usize, usize)>> = std::cell::RefCell::new(FastMap::default());
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        lists.reserve(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = SUBMIT_BATCH.take();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -10422,6 +10432,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let through_watch = started.elapsed().saturating_sub(settled);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -10524,6 +10535,7 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        let through_lists = started.elapsed().saturating_sub(settled);
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
@@ -10541,6 +10553,11 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        // Only keep empty scratch buffers, capped like other submission maps.
+        batch.index.reuse();
+        batch.refreshes.reuse();
+        batch.ranges.reuse();
+        SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -10570,6 +10587,7 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
+        let through_flush = started.elapsed().saturating_sub(settled);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
@@ -10650,6 +10668,7 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let through_uploads = started.elapsed().saturating_sub(settled);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
@@ -10666,6 +10685,17 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        let phases = [
+            started - locked,
+            through_watch,
+            through_lists.saturating_sub(through_watch),
+            through_flush.saturating_sub(through_lists),
+            through_uploads.saturating_sub(through_flush),
+            (prepared - started).saturating_sub(settled).saturating_sub(through_uploads),
+        ];
+        for (counter, elapsed) in PREP_PHASE_US[1..].iter().zip(phases) {
+            counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -12413,6 +12443,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.mark_dirty(DIRTY_GPU_WRITES);
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
@@ -13176,9 +13207,9 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
-                    if batch.has(shadow) {
+                    if let Some(gathered) = batch.take_one(shadow) {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
-                        batch.flush_one(shadow);
+                        Batch::update(gathered);
                     }
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -13230,11 +13261,12 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<Gathered>,
+    ranges: Vec<(usize, usize)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -13258,23 +13290,19 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
+        let at = *self.index.entry(key).or_insert_with(|| {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+            self.refreshes.len() - 1
+        });
         &mut self.refreshes[at]
     }
 
@@ -13303,23 +13331,22 @@ impl Batch {
         let _ = ask;
     }
 
-    /// Whether a refresh of `shadow`'s copy is gathered.
-    fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.index.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
-    }
-
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
-            return;
-        };
+        if let Some(gathered) = self.take_one(shadow) {
+            Self::update(gathered);
+        }
+    }
+
+    fn take_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
+        let at = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize))?;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        Some(gathered)
     }
 
     /// Brings what was gathered for a copy up to date, timed.
@@ -13381,16 +13408,18 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        // ask_ahead itself returns immediately during an active submission
+        // watch. Avoid rebuilding thousands of ranges just to discard them.
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
+            self.ranges.clear();
+            self.ranges.extend(self
                 .refreshes
                 .iter()
                 .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+                .map(|r| (r.from, r.to)));
+            crate::watch::ask_ahead(&self.ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
@@ -14332,6 +14361,8 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let [thin_ms, setup_ms, early_ms, lists_ms, flush_ms, uploads_ms, card_ms] =
+            PREP_PHASE_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -14594,7 +14625,9 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; \
+                 CPU ms/frame thin={thin_ms:.2} setup={setup_ms:.2} early={early_ms:.2} lists={lists_ms:.2} \
+                 flush={flush_ms:.2} uploads={uploads_ms:.2} card={card_ms:.2}",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -16917,7 +16950,11 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn dirty_masks_keep_every_field_until_the_recording_is_cleared() {
         let dirty = std::sync::atomic::AtomicU16::new(0);
-        for (a, b) in [(DIRTY_NAMED, DIRTY_ENTRIES), (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS)] {
+        for (a, b) in [
+            (DIRTY_NAMED, DIRTY_ENTRIES),
+            (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS),
+            (DIRTY_GPU_WRITES, DIRTY_CARD_DECLARED),
+        ] {
             for first in [a, b] {
                 mark_fields(&dirty, DIRTY_SCRATCH);
                 mark_fields(&dirty, first);

@@ -1517,6 +1517,72 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
+// These commands only change the back list's root state. Keep their order
+// (notably table layout history and partial constant writes), but take the
+// state mutex once for a run. Diagnostics still observe the individual calls.
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn root_binding(op: u64) -> bool {
+    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS)
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn bind_run(s: &mut crate::draw::State, stream: &[u64], i: &mut usize, calls: &mut u64) {
+    loop {
+        let head = stream[*i];
+        let op = head & 0xffff;
+        let end = *i + 1 + (head >> 16) as usize;
+        let w = &stream[*i + 1..end];
+        match op {
+            TABLE => s.set_table_noted(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2])),
+            ROOT_VIEW => s.set_view(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2]),
+            COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+                let n = w[1] as usize;
+                assert!(n <= (w.len() - 2) * 2);
+                // SAFETY: the initialized, u64-aligned words contain n packed
+                // u32 values from constants(), including any final padding.
+                let values = unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(), n) };
+                s.set_constants(op == COMPUTE_CONSTANTS, w[0] as u32, values, (w[0] >> 32) as u32);
+            }
+            op if op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64 => {
+                s.set_constants(op == Plain::COMPUTE_CONSTANT as u64, w[0] as u32, &[w[1] as u32], w[2] as u32);
+            }
+            _ => s.set_view(op == Plain::COMPUTE_VIEW as u64, w[0] as u32, w[1], 0),
+        }
+        *i = end;
+        *calls += 1;
+        // Leave the next abandonment check to translate, even mid-run.
+        if *calls % 64 == 63 || end == stream.len() || !root_binding(stream[end] & 0xffff) {
+            break;
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+fn root_runs_stop_at_draws_and_cancellation_checks() {
+    let stream = [
+        ROOT_VIEW | (3 << 16), 1, 32, 64,
+        GRAPHICS_CONSTANTS | (4 << 16), 0, 3, 1 | (2 << 32), 3,
+        Plain::GRAPHICS_CONSTANT as u64 | (3 << 16), 0, 4, 1,
+        Plain::DRAW as u64 | (4 << 16), 3, 1, 0, 0,
+    ];
+    let mut state = crate::draw::State::default();
+    let (mut i, mut calls) = (0, 62);
+    bind_run(&mut state, &stream, &mut i, &mut calls);
+    assert_eq!((i, calls), (4, 63));
+    bind_run(&mut state, &stream, &mut i, &mut calls);
+    assert_eq!((i, calls), (13, 65));
+    state.assert_test_bindings((32, 64), &[1, 4, 3]);
+    for op in [RESET, CLOSE, UPLOAD, BARRIER, Plain::SET_PIPELINE as u64, Plain::DISPATCH as u64] {
+        assert!(!root_binding(op));
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -1525,12 +1591,21 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if calls % 64 == 63 {
+            skip = abandoned.load(Acquire);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if !skip && root_binding(op) {
+            let start = i;
+            with_state(list, |_, s| bind_run(s, stream, &mut i, &mut calls));
+            if i != start {
+                continue;
+            }
+            // No host state: fall through to the ordinary no-op path.
+        }
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
         calls += 1;
-        if calls % 64 == 0 {
-            skip = abandoned.load(Acquire);
-        }
         if op == UPLOAD {
             let (place, size) = (w[0], w[1]);
             // SAFETY: a list of ours, which this thread translates.

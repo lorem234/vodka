@@ -3165,6 +3165,12 @@ impl State {
         }
     }
 
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    pub(crate) fn assert_test_bindings(&self, view: (u64, u64), constants: &[u32]) {
+        assert!(matches!(self.compute.first(), Some(Root::View(a, n)) if (*a, *n) == view));
+        assert!(matches!(self.graphics.first(), Some(Root::Constants(c)) if c.as_slice() == constants));
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute

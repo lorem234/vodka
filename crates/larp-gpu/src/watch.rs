@@ -589,7 +589,25 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     // `writes`, which guards them.
     {
         let before = pieces.len();
-        pieces.retain(|p| !known_view(p.0 * PAGE));
+        // Reuse one read guard for a bounded group. Do not hold it over
+        // a kernel query, journal update or allocation. Published views
+        // still take the lock-free path, including all-published groups.
+        let light = light_refresh();
+        let mut guard = None;
+        let mut left = 0;
+        pieces.retain(|p| {
+            if left == 0 {
+                guard = None;
+                left = 32;
+            }
+            left -= 1;
+            let block = p.0 * PAGE / BLOCK;
+            if light && PUBLISHED.all(block, block + 1) {
+                return false;
+            }
+            !known_view_locked(guard.get_or_insert_with(guards_read), block)
+        });
+        drop(guard);
         for _ in pieces.len()..before {
             crate::vmcalls::spared();
         }
@@ -1296,6 +1314,7 @@ fn lock_block_stripe_list(stripes: &mut Vec<usize>) -> Vec<std::sync::MutexGuard
         .collect()
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Guards {
     /// Blocks we made read-only.
     protected: BTreeSet<usize>,
@@ -1695,7 +1714,11 @@ fn known_view(at: usize) -> bool {
     if light_refresh() && PUBLISHED.all(block, block + 1) {
         return true;
     }
-    let g = guards_read();
+    known_view_locked(&guards_read(), block)
+}
+
+#[inline]
+fn known_view_locked(g: &Guards, block: usize) -> bool {
     g.is_covered(block, block + 1)
         || g.views.contains(&block)
         || g.protected.contains(&block)
@@ -3390,6 +3413,17 @@ mod watch_tests {
 
     /// Serializes tests that touch `AHEAD` state or install/exercise `MEM_MAPPED` views.
     static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn view_filter_preserves_interval_edges_and_sparse_blocks() {
+        let mut g = Guards::default();
+        g.covered.insert(31, 34);
+        g.views.insert(40);
+        g.protected.insert(55);
+        g.absent.insert(64);
+        let found: Vec<_> = (0..96).filter(|&b| known_view_locked(&g, b)).collect();
+        assert_eq!(found, [31, 32, 33, 40, 55, 64]);
+    }
 
     struct MappedView {
         mapping: windows_sys::Win32::Foundation::HANDLE,
