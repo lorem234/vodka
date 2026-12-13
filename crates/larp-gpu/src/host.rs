@@ -7262,7 +7262,10 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // Keep the upload queue's allocation for the common case. Only
+        // readbacks have to move to a separate graphics-queue batch.
+        let mut up = owned;
+        let owned = up.extract_if(.., |send| send.copy.readback().is_some()).collect();
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -9612,8 +9615,17 @@ impl Host {
             return false;
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] {
+            return false;
+        }
+        // Completed values are as safe to skip as waits already enqueued.
+        // Remember just this dependency, never a device-loss sentinel.
+        // SAFETY: a plain query of the other queue's monotonic fence.
+        let done = unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() };
+        if done >= value {
+            if done != u64::MAX {
+                waited[queue] = value;
+            }
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -9749,6 +9761,9 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };

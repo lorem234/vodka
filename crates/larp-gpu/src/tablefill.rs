@@ -470,7 +470,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !(cfg!(feature = "diagnostics") || (crate::cardzones::times() && !crate::cardzones::queue_profile())) {
         return;
     }
     add_slow(n, by);

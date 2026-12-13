@@ -119,6 +119,21 @@ fn times_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// List-level timing for laptops. Keep the normal submission and fence
+/// probes, but avoid a query and a name lookup at each pipeline change.
+pub(crate) fn queue_profile() -> bool {
+    static QUEUES: OnceLock<bool> = OnceLock::new();
+    *QUEUES.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|s| s == "queues") && !larp_tracy::ON)
+}
+
+static TRANSLATION: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn translation(pending: u64, inline_us: u64, wait_us: u64, timeouts: u64) {
+    for (sum, value) in TRANSLATION.iter().zip([pending, inline_us, wait_us, timeouts]) {
+        sum.fetch_add(value, Ordering::Relaxed);
+    }
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -134,7 +149,7 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if queue_profile() { 1 } else if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -271,6 +286,12 @@ fn stamps(count: u32) -> Option<Stamps> {
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
+        return;
+    }
+    if queue_profile() {
+        if list.zones.key.load(Ordering::Relaxed) == 0 {
+            marked(&list.list, &list.zones, 1, None, Cow::Borrowed("title list"));
+        }
         return;
     }
     let scope = SCOPE.get();
@@ -874,6 +895,13 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let [pending, inline, wait, timeouts] =
+        TRANSLATION.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "translation per frame pending={pending:.2} inline_ms={:.3} wait_ms={:.3} timeouts={timeouts:.2}",
+        inline / 1000.0, wait / 1000.0
+    );
+    crate::reflex::report_updates();
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -965,8 +993,10 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
+    if !queue_profile() {
+        crate::tablefill::report(frames);
+        crate::descriptor::stage::ways::report(frames);
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

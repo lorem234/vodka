@@ -378,6 +378,39 @@ fn number() -> u64 {
 /// The frame of the tick being run (only the update thread ticks), and the
 /// last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
+
+// One update thread. Measure its own CPU time separately from elapsed
+// time (including jobs on other threads and waits). GetThreadTimes has
+// coarse granularity, so report averages over each whole profile window.
+thread_local! {
+    static UPDATE: std::cell::Cell<Option<(Instant, u64, Option<u64>)>> = const { std::cell::Cell::new(None) };
+}
+static UPDATE_TOTALS: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+
+fn update_thread_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the calling thread and four valid FILETIME outputs.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return 0;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+pub(crate) fn report_updates() {
+    let [count, wall, cpu, built_count, built, longest] =
+        std::mem::take(&mut *UPDATE_TOTALS.lock().unwrap_or_else(|e| e.into_inner()));
+    if count > 0 {
+        let average = |us: u64, n: u64| us as f64 / n.max(1) as f64 / 1000.0;
+        tracing::info!(
+            "game update ticks={count} wall_ms={:.3} thread_cpu_ms={:.3} flips={built_count} to_flip_ms={:.3} longest_ms={:.3}",
+            average(wall, count), average(cpu, count), average(built, built_count), average(longest, 1)
+        );
+    }
+}
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The frame the update thread has built and the render thread has not
@@ -457,10 +490,28 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+    if crate::cardzones::times() {
+        UPDATE.set(Some((Instant::now(), update_thread_us(), None)));
+    }
 }
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    if crate::cardzones::times() && let Some((start, cpu, flip)) = UPDATE.take() {
+        let elapsed = start.elapsed().as_micros() as u64;
+        let now = update_thread_us();
+        let mut totals = UPDATE_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+        totals[0] += 1;
+        totals[1] += elapsed;
+        if cpu != 0 {
+            totals[2] += now.saturating_sub(cpu);
+        }
+        if let Some(at) = flip {
+            totals[3] += 1;
+            totals[4] += at;
+        }
+        totals[5] = totals[5].max(elapsed);
+    }
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -473,6 +524,9 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    if crate::cardzones::times() && let Some((start, cpu, None)) = UPDATE.get() {
+        UPDATE.set(Some((start, cpu, Some(start.elapsed().as_micros() as u64))));
+    }
     let frame = TICK.load(Relaxed);
     if frame != 0 {
         if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {

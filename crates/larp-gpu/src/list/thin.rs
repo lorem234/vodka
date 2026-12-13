@@ -63,6 +63,21 @@ fn chunk() -> usize {
     CHUNK
 }
 
+// Keep first work and the last stretch responsive. When at least two
+// chunks are queued the translator already has work, so amortize the next
+// transfer within the normal buffer capacity. Close always flushes.
+fn next_chunk(backlog: usize) -> usize {
+    if backlog >= 2 { CHUNK + 128 } else { CHUNK }
+}
+
+#[test]
+fn batching_only_applies_while_translation_is_backlogged() {
+    assert_eq!(next_chunk(0), CHUNK);
+    assert_eq!(next_chunk(1), CHUNK);
+    assert!((CHUNK + 1..=CHUNK + 256).contains(&next_chunk(2)));
+    assert_eq!(next_chunk(usize::MAX), next_chunk(2));
+}
+
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
@@ -179,6 +194,7 @@ fn release_refs(refs: Vec<usize>) {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
+    batch_words: usize,
     words: Vec<u64>,
     // The command stream only borrows addresses. Keep ownership even if
     // reset/drop discards the words before a translator sees them.
@@ -260,6 +276,7 @@ impl Front {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.batch_words = chunk();
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
@@ -274,7 +291,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.batch_words {
             self.hand_over();
         }
     }
@@ -297,7 +314,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.batch_words {
             self.hand_over();
         }
     }
@@ -314,6 +331,7 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back((words, uploads));
+            self.batch_words = next_chunk(inner.chunks.len());
             inner.refs.append(&mut self.refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -469,6 +487,9 @@ pub(crate) struct Recording {
     back_ptr: std::sync::atomic::AtomicUsize,
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
+    // Submitters only need CLOSE. Intermediate chunk notifications are
+    // for external calls waiting for a partially recorded list.
+    completed: Condvar,
     abandoned: AtomicBool,
     /// Chunks handed over, and translated.
     handed: AtomicU64,
@@ -500,6 +521,7 @@ impl Recording {
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
+            completed: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
@@ -590,6 +612,7 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        self.completed.notify_all();
                         // The back is ready. Don't make submitters wait on
                         // stream recycling and potentially slow COM releases.
                         if wake {
@@ -850,6 +873,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !slots.is_empty() {
+        let profile = crate::cardzones::times();
+        let mut inline_us = 0;
+        let mut wait_us = 0;
+        let mut timeouts = 0;
         let mut pending: Vec<_> = slots.iter().map(|(_, recording)| recording).collect();
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
@@ -875,7 +902,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         if let Some(rec) = first_claimed {
+            let start = profile.then(std::time::Instant::now);
             rec.run_guarded();
+            if let Some(start) = start {
+                inline_us += start.elapsed().as_micros() as u64;
+            }
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
@@ -896,7 +927,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 found
             };
             if let Some(rec) = claimed {
+                let start = profile.then(std::time::Instant::now);
                 rec.run_guarded();
+                if let Some(start) = start {
+                    inline_us += start.elapsed().as_micros() as u64;
+                }
                 continue;
             }
             // All remaining recordings are actively running on `larp-list-*`
@@ -904,11 +939,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+                let start = profile.then(std::time::Instant::now);
+                let (lock, result) = target.completed.wait_timeout(inner, std::time::Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(lock);
+                if let Some(start) = start {
+                    wait_us += start.elapsed().as_micros() as u64;
+                    timeouts += u64::from(result.timed_out());
+                }
             }
+        }
+        if profile {
+            crate::cardzones::translation(slots.len() as u64, inline_us, wait_us, timeouts);
         }
     }
     // Completed lists need no Arc clone or second output allocation. Only

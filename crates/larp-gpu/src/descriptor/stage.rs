@@ -2562,7 +2562,7 @@ pub(crate) mod ways {
     pub(crate) const TOGETHER: u32 = 256;
 
     pub(crate) fn add(way: Way) {
-        if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        if !(cfg!(feature = "diagnostics") || (crate::cardzones::times() && !crate::cardzones::queue_profile())) {
             return;
         }
         LOCAL.with(|l| {
