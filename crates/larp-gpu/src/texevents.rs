@@ -2762,6 +2762,11 @@ pub(crate) fn due() -> Vec<u64> {
 /// the frame then, the slot and the texture.
 static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
+static LINGER_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn retention() -> [u64; 3] {
+    [LINGERING.load(Relaxed), HOLDING.load(Relaxed), FREED_COUNT.load(Relaxed)]
+}
 
 /// Frames a slot keeps a released texture: the title's own wait between a
 /// range's last view and its free (`g_frame_render_counter + 2`).
@@ -2779,7 +2784,12 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    all.push((number, frame, handle, hosted));
+    if all.len() == 1 {
+        LINGER_DUE.store(frame.saturating_add(LINGER_FRAMES), Relaxed);
+    }
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2795,6 +2805,11 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    // Several submissions share a frame. Avoid taking three locks and
+    // scanning young entries until at least one can pass its frame test.
+    if frame < LINGER_DUE.load(Relaxed) {
+        return Vec::new();
+    }
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2802,20 +2817,25 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
+        let mut next = u64::MAX;
         let mut i = 0;
         while i < all.len() {
             let (number, since, handle, _) = &all[i];
+            let due = since.saturating_add(LINGER_FRAMES);
             if *number <= finished
-                && since + LINGER_FRAMES <= frame
+                && due <= frame
                 && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
                 && !freed_held(handle)
             {
                 let (_, _, handle, hosted) = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
+                // A hold or fence may clear on the very next submission.
+                next = next.min(due);
                 i += 1;
             }
         }
+        LINGER_DUE.store(next, Relaxed);
     }
     drop(holding);
     if over.is_empty() {

@@ -2184,6 +2184,34 @@ struct Mine {
 }
 
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static DEPARTED: AtomicU64 = AtomicU64::new(0);
+static RETURNED_UNUSED: AtomicU64 = AtomicU64::new(0);
+
+// Only the registry, the worker's TLS and short-lived sweep snapshots
+// own these Arcs. An overlapping sweep can delay removal by one pass.
+fn departed<T>(workers: &mut Vec<Arc<T>>) -> Vec<Arc<T>> {
+    workers.extract_if(.., |worker| Arc::strong_count(worker) == 1).collect()
+}
+
+#[test]
+fn worker_outlives_tls_while_a_sweep_uses_it() {
+    let worker = Arc::new(1);
+    let mut registered = vec![worker.clone(), Arc::new(2)];
+    assert_eq!(departed(&mut registered), [Arc::new(2)]);
+    let sweep = registered.clone();
+    drop(worker);
+    assert!(departed(&mut registered).is_empty());
+    drop(sweep);
+    assert_eq!(departed(&mut registered), [Arc::new(1)]);
+    assert!(registered.is_empty());
+}
+
+pub(crate) fn retention() -> [u64; 5] {
+    let workers = MINES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    [workers as u64, DEPARTED.load(Relaxed), RETURNED_UNUSED.load(Relaxed),
+     order.live.len() as u64, order.ended.len() as u64]
+}
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2467,7 +2495,22 @@ pub(crate) fn sweep() {
     }
     retire_all(ended);
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (mines, gone) = {
+        let mut workers = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = departed(&mut workers);
+        (workers.clone(), gone)
+    };
+    for worker in gone {
+        // Only unissued slots can go straight back. Dropping the worker
+        // outside MINES retires issued slots through FrameSet as usual.
+        let Some(worker) = Arc::into_inner(worker) else { continue };
+        let mut mine = worker.into_inner().unwrap_or_else(|e| e.into_inner());
+        DEPARTED.fetch_add(1, Relaxed);
+        if !mine.slots.is_empty() && let Some(heap) = heap() {
+            RETURNED_UNUSED.fetch_add(mine.slots.len() as u64, Relaxed);
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {

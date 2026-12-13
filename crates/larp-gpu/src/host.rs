@@ -1002,11 +1002,9 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        // Tags from different producers need not be sorted. Keep queued
+        // objects in place and run destructors only after unlocking.
+        retired.extract_if(.., |(at, _)| *at <= finished).collect()
     };
     drop_retired(done.into_iter().map(|(_, object)| object));
 }
@@ -1167,6 +1165,7 @@ static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::at
 // Nonoverlapping portions of the early and late drains. Counter updates
 // are once per submission, even for thousands of individual copies.
 static DRAIN_US: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static TEXTURE_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static COPY_PATH_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// After submissions: shader-written ranges compared and copied back into
@@ -7708,10 +7707,15 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let start = std::time::Instant::now();
         self.mips_send(number, coalesce.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
+        let mips = std::time::Instant::now();
+        let drained = crate::texevents::take();
+        let read = std::time::Instant::now();
+        if let Some(drained) = drained {
             self.texture_drain(number, drained, coalesce);
         }
+        let drain = std::time::Instant::now();
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -7736,6 +7740,9 @@ impl Host {
                 );
                 crate::texevents::nulled();
             }
+        }
+        for (counter, elapsed) in TEXTURE_US.iter().zip([mips - start, read - mips, drain - read, drain.elapsed()]) {
+            counter.fetch_add(elapsed.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -7905,6 +7912,7 @@ impl Host {
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
+        #[derive(Clone, Copy)]
         enum ResolvedOp {
             Upload { op_idx: usize, into: usize },
             GpuUpload { op_idx: usize, into: usize },
@@ -7947,12 +7955,14 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_touched: Vec<usize> = Vec::with_capacity(seen.len());
+                // A wave is always a contiguous run in the resolved stream.
+                // Borrow it in place instead of copying every op into a second vector.
+                let mut wave_start = 0;
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
@@ -7966,7 +7976,7 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
-                    for rop in wave_ops.drain(..) {
+                    for &rop in wave_ops {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
@@ -8030,34 +8040,25 @@ impl Host {
                         }
                     }
                 };
-                for rop in resolved {
+                for (index, &rop) in resolved.iter().enumerate() {
                     match rop {
-                        ResolvedOp::Upload { op_idx, into } => {
+                        ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..index], &mut barriers);
+                                wave_start = index;
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(ResolvedOp::Upload { op_idx, into });
                         }
-                        ResolvedOp::GpuUpload { op_idx, into } => {
-                            if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if wave_state[into].is_none() {
-                                wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
-                                wave_touched.push(into);
-                            }
-                            wave_ops.push(ResolvedOp::GpuUpload { op_idx, into });
-                        }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { from, into, .. } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..index], &mut barriers);
+                                wave_start = index;
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -8069,11 +8070,10 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..], &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -8136,7 +8136,7 @@ impl Host {
             retire(hold);
         }
         drop(seen);
-        drop(ops);
+        crate::mips::recycle_ops(ops);
         drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
@@ -14415,6 +14415,8 @@ impl Meter {
             PREP_PHASE_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         let [first_heap, buffers, watch, pieces, textures, objects, small, last_heap, signals] =
             DRAIN_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [mips, tex_read, tex_drain, tex_flip] =
+            TEXTURE_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         let [plan, encode, execute] =
             COPY_PATH_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         let [collect, pack, writers, issue] = crate::heapfeed::drain_times(frames);
@@ -14690,7 +14692,8 @@ impl Meter {
                 "upload ms/frame first_heap={first_heap:.2} buffers={buffers:.2} watch={watch:.2} \
                  pieces={pieces:.2} textures={textures:.2} objects={objects:.2} small={small:.2} \
                  last_heap={last_heap:.2} signals={signals:.2} heap_collect={collect:.2} heap_pack={pack:.2} \
-                 heap_writers={writers:.2} heap_issue={issue:.2} copy_plan={plan:.2} copy_encode={encode:.2} copy_execute={execute:.2}"
+                 heap_writers={writers:.2} heap_issue={issue:.2} copy_plan={plan:.2} copy_encode={encode:.2} copy_execute={execute:.2} \
+                 mips={mips:.2} tex_read={tex_read:.2} tex_drain={tex_drain:.2} tex_flip={tex_flip:.2}"
             );
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

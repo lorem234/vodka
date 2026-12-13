@@ -463,6 +463,23 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [allocators, idle_allocators, trimmed] = crate::allocators::trim_idle();
+    let [workers, departed, slots_returned, live_lists, waiting_views] = crate::descriptor::stage::retention();
+    let [lingering, held, freed] = crate::texevents::retention();
+    let pc = a.largest(crate::hostmem::Place::Pc).into_iter()
+        .take(6).map(|(pool, bytes)| format!("{pool:?} {}", mb(bytes)))
+        .collect::<Vec<_>>().join(", ");
+    let mips = crate::mips::retention();
+    tracing::info!(
+        tracked_card_mb = mb(a.total(crate::hostmem::Place::Card)),
+        tracked_pc_mb = mb(a.total(crate::hostmem::Place::Pc)),
+        pc_pools = %pc, allocators, idle_allocators, trimmed,
+        workers, departed, slots_returned, live_lists, waiting_views,
+        lingering, held, freed,
+        mip_handles = mips.map(|v| v[0]), buffers = mips.map(|v| v[1]),
+        named = mips.map(|v| v[2]), kept = mips.map(|v| v[3]),
+        "resource retention"
+    );
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,

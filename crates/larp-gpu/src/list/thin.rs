@@ -590,12 +590,14 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        // The back is ready. Don't make submitters wait on
+                        // stream recycling and potentially slow COM releases.
+                        if wake {
+                            self.moved.notify_all();
+                        }
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
                             return;
@@ -667,7 +669,9 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
-            let keep = {
+            // A cancelled recording never went through detach. Its back
+            // can still own uploads, allocator leases and a live list guard.
+            let keep = inner.closed && !self.abandoned.load(Acquire) && {
                 let mut backs = held(&BACKS);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
@@ -825,7 +829,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<(usize, Arc<Recording>)> = Vec::new();
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
             out.push(l);
@@ -841,13 +844,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     out.push(back);
                 }
             } else {
-                pending.push(recording.clone());
                 slots.push((out.len(), recording.clone()));
                 out.push(std::ptr::null());
             }
         }
     }
-    if !pending.is_empty() {
+    if !slots.is_empty() {
+        let mut pending: Vec<_> = slots.iter().map(|(_, recording)| recording).collect();
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.

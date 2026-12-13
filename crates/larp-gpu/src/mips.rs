@@ -674,6 +674,12 @@ pub(crate) struct Mips {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+pub(crate) fn retention() -> Option<[usize; 4]> {
+    let guard = MIPS.try_lock().ok()?;
+    let m = guard.as_ref()?;
+    Some([m.slots.len().saturating_sub(m.free.len()), m.buffers.len(), m.store.by_name.len(), m.store.kept.len()])
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
@@ -710,7 +716,20 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() { Vec::new() } else { std::mem::take(&mut *queued) }
+}
+
+// Drop all resources outside the queue lock. Keep only bounded storage
+// and never replace operations enqueued by a concurrent streaming worker.
+pub(crate) fn recycle_ops(mut ops: Vec<Op>) {
+    ops.clear();
+    if ops.capacity() <= (512 << 10) / std::mem::size_of::<Op>()
+        && let Ok(mut queued) = OPS.try_lock()
+        && queued.is_empty() && ops.capacity() > queued.capacity()
+    {
+        std::mem::swap(&mut *queued, &mut ops);
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -2338,7 +2357,7 @@ fn check_compaction() {
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let frame = crate::frame::current();
-    if !always && !card_over && frame < NEXT_LOOK.load(Relaxed) {
+    if !always && frame < NEXT_LOOK.load(Relaxed) {
         return;
     }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
@@ -2366,10 +2385,28 @@ fn check_compaction() {
         drop(guard);
         crate::host::note_hitch_us(crate::host::HITCH_COMPACT, start.elapsed().as_micros() as u64);
         // Let previous copies retire before scanning every handle again.
-        // Above target the next frame can always compact immediately.
-        let delay = if refused != 0 && moved == 0 { 12 } else if refused != 0 { 6 } else { 3 };
+        let delay = compaction_delay(card_over, moved, refused);
         NEXT_LOOK.store(frame.saturating_add(delay), Relaxed);
     }
+}
+
+// A successful move keeps its old allocation in flight. Under sustained
+// pressure don't walk all handles again before it can be released.
+fn compaction_delay(over: bool, moved: usize, refused: u32) -> u64 {
+    match (over, moved, refused) {
+        (true, 0, _) => 2 * GOING_FRAMES,
+        (false, 0, 1..) => 12,
+        (false, _, 1..) => 6,
+        _ => GOING_FRAMES,
+    }
+}
+
+#[test]
+fn pressure_allows_retirement_before_retrying_compaction() {
+    assert_eq!(compaction_delay(true, 1, 0), GOING_FRAMES);
+    assert!(compaction_delay(true, 0, 1) > GOING_FRAMES);
+    assert_eq!(compaction_delay(false, 0, 1), 12);
+    assert_eq!(compaction_delay(false, 1, 1), 6);
 }
 
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {

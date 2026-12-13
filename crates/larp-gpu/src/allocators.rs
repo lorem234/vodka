@@ -112,6 +112,28 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
+// Retire the cold end of each LIFO pool gradually after a burst. Only
+// reset, unleased allocators enter FREE. Never call the driver under FREE.
+pub(crate) fn trim_idle() -> [u64; 3] {
+    static TRIMMED: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::queue::presented();
+    let mut cold = Vec::new();
+    let mut idle = 0;
+    {
+        let mut pools = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for pool in pools.iter_mut() {
+            let count = pool.iter().take(pool.len().saturating_sub(8).min(4))
+                .take_while(|p| frame.saturating_sub(lock(p).frame) >= 480)
+                .count();
+            cold.extend(pool.drain(..count));
+            idle += pool.len();
+        }
+    }
+    TRIMMED.fetch_add(cold.len() as u64, Relaxed);
+    drop(cold);
+    [COUNTS[ALIVE].load(Relaxed), idle as u64, TRIMMED.load(Relaxed)]
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
